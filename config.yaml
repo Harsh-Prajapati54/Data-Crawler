@@ -564,7 +564,7 @@ output:
   # Maximum combined train + validation size = 50 GiB.
   # (In GitHub Actions each run writes to its own shard directory, so this
   # acts as a per-run cap there.)
-  max_dataset_size_bytes: 53687091200
+  max_dataset_size_bytes: 10737418240
 
   validation_ratio: 0.10
   split_seed: 42
