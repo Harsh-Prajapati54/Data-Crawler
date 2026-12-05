@@ -275,6 +275,22 @@ class CrawlState:
     def commit(self) -> None:
         self.conn.commit()
 
+    def rollback(self) -> None:
+        """Discard uncommitted changes (e.g. hashes of a repository that failed)."""
+        self.conn.rollback()
+
+    def mark_new(self, full_name: str) -> None:
+        """Return a partially processed repository to the pool for a later run."""
+        self.conn.execute(
+            "UPDATE repositories SET status='new', updated_at=? WHERE full_name=?",
+            (utc_now(), full_name),
+        )
+        self.conn.commit()
+
+    def checkpoint(self) -> None:
+        """Fold the WAL into the main database file so it can be copied alone."""
+        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
 
     def counts(self) -> dict[str, int]:
         rows = self.conn.execute(

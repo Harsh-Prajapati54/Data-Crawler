@@ -8,7 +8,7 @@ import tokenize
 from dataclasses import dataclass
 from hashlib import sha256
 
-from .config import FileFilterConfig, QualityConfig
+from .config import FileFilterConfig, PrivacyConfig, QualityConfig
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,43 @@ def _repeated_line_ratio(code: str) -> float:
     return 1.0 - (unique / len(lines))
 
 
+_EMAIL_RE = re.compile(
+    r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w-])"
+)
+# Placeholder domains that carry no personal information.
+_SAFE_EMAIL_DOMAINS = ("example.com", "example.org", "example.net", "localhost")
+
+
+def redact_emails(code: str, placeholder: str = "<EMAIL>") -> str:
+    """Replace e-mail addresses (author headers, contact strings) with a placeholder."""
+
+    def _sub(match: re.Match[str]) -> str:
+        address = match.group(0)
+        domain = address.rsplit("@", 1)[-1].lower()
+        if any(domain == d or domain.endswith("." + d) for d in _SAFE_EMAIL_DOMAINS):
+            return address
+        return placeholder
+
+    return _EMAIL_RE.sub(_sub, code)
+
+
+def _check_line_statistics(code: str, quality_config: QualityConfig) -> None:
+    """Reject minified code, embedded data blobs and other non-human-written files."""
+    lines = code.splitlines()
+    if not lines:
+        return
+    if quality_config.max_line_length > 0:
+        if max(len(line) for line in lines) > quality_config.max_line_length:
+            raise RejectedCode("long_line")
+    if quality_config.max_avg_line_length > 0:
+        if sum(len(line) for line in lines) / len(lines) > quality_config.max_avg_line_length:
+            raise RejectedCode("high_avg_line_length")
+    if quality_config.min_alphanum_fraction > 0:
+        alnum = sum(ch.isalnum() for ch in code)
+        if alnum / max(len(code), 1) < quality_config.min_alphanum_fraction:
+            raise RejectedCode("low_alphanum_fraction")
+
+
 def _tokenize(code: str) -> list[tokenize.TokenInfo]:
     tokens = []
     reader = io.StringIO(code).readline
@@ -109,8 +146,18 @@ def structural_fingerprint(code: str) -> str:
     return sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def process_code(code: str, file_config: FileFilterConfig, quality_config: QualityConfig) -> ProcessedCode:
+def process_code(
+    code: str,
+    file_config: FileFilterConfig,
+    quality_config: QualityConfig,
+    privacy_config: PrivacyConfig | None = None,
+) -> ProcessedCode:
     cleaned = clean_code(code, file_config, quality_config)
+
+    if privacy_config is not None and privacy_config.redact_emails:
+        cleaned = redact_emails(cleaned, privacy_config.email_placeholder)
+
+    _check_line_statistics(cleaned, quality_config)
 
     if quality_config.reject_generated_code and _looks_generated(cleaned, quality_config.generated_markers):
         raise RejectedCode("generated_code")

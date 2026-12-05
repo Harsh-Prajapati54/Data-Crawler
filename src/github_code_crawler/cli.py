@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .config import get_github_token, load_config
+from .config import apply_overrides, get_github_token, load_config
 from .github_client import GitHubClient
 from .logging_utils import setup_logging
 from .pipeline import CrawlerPipeline
@@ -28,6 +28,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--preview",
         action="store_true",
         help="Search and display the repositories that would be selected, without downloading code.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Write train/validation/manifest JSONL into this directory instead of the "
+        "configured paths (file names are kept). Useful for per-run shards in CI.",
+    )
+    parser.add_argument(
+        "--max-runtime-minutes",
+        type=float,
+        default=None,
+        help="Stop cleanly after this many minutes (overrides runtime.max_runtime_minutes).",
     )
     return parser
 
@@ -102,7 +114,11 @@ def main() -> int:
     args = build_parser().parse_args()
 
     try:
-        config = load_config(args.config)
+        config = apply_overrides(
+            load_config(args.config),
+            output_dir=args.output_dir,
+            max_runtime_minutes=args.max_runtime_minutes,
+        )
     except Exception as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -138,6 +154,8 @@ def main() -> int:
         print(f"Accepted:   {stats['files_accepted']}")
         print(f"Repositories crawled: {stats['repositories_crawled']}")
         print(f"Repositories failed:  {stats['repositories_failed']}")
+        if stats.get("time_budget_reached"):
+            print("Stopped early: time budget reached (state saved; next run continues)")
         return 0
     except KeyboardInterrupt:
         logger.warning("Interrupted by user")

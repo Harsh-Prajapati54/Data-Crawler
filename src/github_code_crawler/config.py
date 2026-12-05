@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,17 @@ class QualityConfig:
     generated_markers: tuple[str, ...]
     reject_binary: bool
     max_repeated_line_ratio: float
+    # Filters in the style of The Stack / StarCoder data cleaning.
+    # 0 disables a check.
+    max_line_length: int = 0
+    max_avg_line_length: float = 0.0
+    min_alphanum_fraction: float = 0.0
+
+
+@dataclass(frozen=True)
+class PrivacyConfig:
+    redact_emails: bool = False
+    email_placeholder: str = "<EMAIL>"
 
 
 @dataclass(frozen=True)
@@ -114,6 +125,9 @@ class RuntimeConfig:
     continue_on_repository_error: bool
     max_files_per_repository: int
     max_output_records: int
+    # Wall-clock budget for one run; 0 = unlimited. The crawler stops cleanly
+    # between files once it is exceeded (used for GitHub Actions' 6h job cap).
+    max_runtime_minutes: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -127,6 +141,7 @@ class AppConfig:
     sampling: SamplingConfig
     output: OutputConfig
     runtime: RuntimeConfig
+    privacy: PrivacyConfig = PrivacyConfig()
 
 
 def _require(mapping: dict[str, Any], key: str) -> Any:
@@ -228,6 +243,7 @@ def load_config(path: str | Path) -> AppConfig:
     sampling = _require(raw, "sampling")
     out = _require(raw, "output")
     rt = _require(raw, "runtime")
+    privacy = raw.get("privacy") or {}
 
     extensions = tuple(str(x).lower() for x in _require(ff, "extensions"))
     if not extensions:
@@ -326,6 +342,13 @@ def load_config(path: str | Path) -> AppConfig:
             generated_markers=tuple(str(x).lower() for x in _require(q, "generated_markers")),
             reject_binary=bool(q.get("reject_binary", True)),
             max_repeated_line_ratio=repeated_ratio,
+            max_line_length=_as_int(q.get("max_line_length", 0), "quality.max_line_length"),
+            max_avg_line_length=float(q.get("max_avg_line_length", 0)),
+            min_alphanum_fraction=float(q.get("min_alphanum_fraction", 0)),
+        ),
+        privacy=PrivacyConfig(
+            redact_emails=bool(privacy.get("redact_emails", False)),
+            email_placeholder=str(privacy.get("email_placeholder", "<EMAIL>")),
         ),
         security=SecurityConfig(
             enabled=bool(sec.get("enabled", True)),
@@ -369,9 +392,44 @@ def load_config(path: str | Path) -> AppConfig:
                 rt.get("max_output_records", 0),
                 "runtime.max_output_records",
             ),
+            max_runtime_minutes=float(rt.get("max_runtime_minutes", 0) or 0),
         ),
     )
 
 
 def get_github_token(config: AppConfig) -> str | None:
-    return os.getenv(config.github.token_env)
+    return os.getenv(config.github.token_env) or None
+
+
+def apply_overrides(
+    config: AppConfig,
+    *,
+    output_dir: str | Path | None = None,
+    max_runtime_minutes: float | None = None,
+) -> AppConfig:
+    """Return a copy of ``config`` with command-line overrides applied.
+
+    ``output_dir`` keeps the configured file names but writes them into a
+    different directory. This lets CI write every run to a fresh shard
+    while the persistent state database still deduplicates across runs.
+    """
+    if output_dir is not None:
+        out_dir = Path(output_dir)
+        output = config.output
+        config = replace(
+            config,
+            output=replace(
+                output,
+                train_file=out_dir / output.train_file.name,
+                validation_file=out_dir / output.validation_file.name,
+                metadata_file=out_dir / output.metadata_file.name,
+            ),
+        )
+    if max_runtime_minutes is not None:
+        if max_runtime_minutes < 0:
+            raise ValueError("max_runtime_minutes must be >= 0")
+        config = replace(
+            config,
+            runtime=replace(config.runtime, max_runtime_minutes=float(max_runtime_minutes)),
+        )
+    return config

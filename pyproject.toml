@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "github-code-crawler"
-version = "0.2.0"
+version = "0.3.0"
 description = "Config-driven, diverse GitHub Python code crawler and LLM dataset builder"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,6 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+hub = [
+    "huggingface_hub>=0.24,<2",
+]
 dev = [
     "pytest>=8,<9",
     "ruff>=0.6,<1",
@@ -23,6 +26,8 @@ dev = [
 
 [project.scripts]
 github-code-crawler = "github_code_crawler.cli:main"
+github-code-crawler-export = "github_code_crawler.json_to_txt:main"
+github-code-crawler-hub = "github_code_crawler.hub:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -9,6 +9,11 @@ github:
   api_base_url: https://api.github.com
   api_version: "2026-03-10"
 
+  # archive = one zipball download per repository (2 API calls per repo, fast).
+  # blobs   = one API call per file (slow, only for debugging).
+  download_method: archive
+  archive_format: zip
+
   queries:
 
     # ============================================================
@@ -398,8 +403,10 @@ github:
   # GitHub allows up to 100 results per page.
   page_size: 100
 
-  # Do not go beyond GitHub's 1000-result search window.
-  max_pages_per_query: 10
+  # Pages fetched per query per run. Progress is saved in the state DB, so each
+  # run continues where the last one stopped (GitHub caps a search at 10 pages).
+  # Keeping this low spreads discovery across runs and leaves time for crawling.
+  max_pages_per_query: 3
 
   sort: stars
   order: desc
@@ -416,8 +423,9 @@ repository_filter:
   # Include small repositories to increase dataset diversity.
   min_stars: 1
 
-  # Maximum repository size = 1 GiB.
-  max_size_bytes: 1073741824
+  # Maximum repository size = 300 MiB (GitHub-reported size). Huge repos are
+  # mostly data/assets and are slow to download on CI runners.
+  max_size_bytes: 314572800
 
   require_license: true
 
@@ -435,15 +443,16 @@ file_filter:
   extensions:
     - .py
 
-  # Maximum individual file size = 1 GiB.
-  max_file_size_bytes: 1073741824
+  # Maximum individual file size = 1 MiB. Larger .py files are almost always
+  # generated code or embedded data, not useful training text.
+  max_file_size_bytes: 1048576
 
   min_code_characters: 80
   min_code_lines: 5
   min_tokens: 20
 
   # Avoid extremely large individual samples.
-  max_code_characters: 500000
+  max_code_characters: 200000
 
   ignore_directories:
     - .git
@@ -478,6 +487,17 @@ quality:
   reject_binary: true
 
   max_repeated_line_ratio: 0.35
+
+  # The Stack / StarCoder-style filters (0 disables).
+  max_line_length: 1000        # minified code / embedded blobs
+  max_avg_line_length: 100
+  min_alphanum_fraction: 0.25  # mostly symbols or encoded data
+
+
+privacy:
+  # Replace e-mail addresses (author headers etc.) with a placeholder.
+  redact_emails: true
+  email_placeholder: "<EMAIL>"
 
 
 security:
@@ -542,6 +562,8 @@ output:
   state_file: run/state.sqlite3
 
   # Maximum combined train + validation size = 50 GiB.
+  # (In GitHub Actions each run writes to its own shard directory, so this
+  # acts as a per-run cap there.)
   max_dataset_size_bytes: 53687091200
 
   validation_ratio: 0.10
@@ -562,3 +584,7 @@ runtime:
 
   # 0 = unlimited.
   max_output_records: 0
+
+  # Stop cleanly after this many minutes (0 = unlimited). The GitHub Actions
+  # workflow overrides it with --max-runtime-minutes.
+  max_runtime_minutes: 0

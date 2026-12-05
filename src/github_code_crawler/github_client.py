@@ -22,7 +22,7 @@ class GitHubClient:
             {
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": config.api_version,
-                "User-Agent": "github-code-crawler/0.2.0",
+                "User-Agent": "github-code-crawler/0.3.0",
             }
         )
         if token:

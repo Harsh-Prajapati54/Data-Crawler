@@ -16,9 +16,78 @@ A configuration-driven, resumable Python source crawler that discovers GitHub re
 > **Use responsibly:** This tool crawls publicly available GitHub source code. Always respect GitHub's policies, repository licenses, API/rate limits, and applicable laws. Do not use it to collect private data, secrets, or bypass access controls.
 
 
-# GitHub Code Crawler
+## Run it on GitHub Actions (builds the dataset while you are offline)
 
-A configuration-driven, resumable Python source crawler that discovers GitHub repositories, samples a diverse repository set, validates and cleans Python code, scans for secrets, deduplicates it, and produces JSONL suitable for code-LLM training.
+`.github/workflows/build-dataset.yml` runs the crawler **every 6 hours** for up to ~5 hours per run. Each run resumes from the saved state, so it keeps finding *new* repositories and never re-adds code it has already collected.
+
+### One-time setup
+
+1. **Push this repository to GitHub** (public repos get unlimited free Actions minutes).
+2. Recommended: store the dataset on Hugging Face so it lives in one place:
+   - Create a **write** token at <https://huggingface.co/settings/tokens>.
+   - In GitHub: *Settings → Secrets and variables → Actions*
+     - **Secrets** tab → `HF_TOKEN` = your token
+     - **Variables** tab → `HF_DATASET_REPO` = e.g. `your-hf-username/python-code-dataset` (created automatically, **private** by default; set variable `HF_DATASET_PUBLIC=true` to create it public)
+3. Optional but recommended: **Secrets** → `CRAWLER_GITHUB_TOKEN` = a GitHub personal access token (fine-grained, *public repositories read-only*, no extra permissions). Without it the workflow uses the built-in token (1,000 API requests/hour instead of 5,000).
+4. *Actions* tab → **Build dataset** → **Run workflow** to start the first run now. After that it runs on its own.
+
+If `HF_TOKEN`/`HF_DATASET_REPO` are not set, the workflow still works: each run's dataset is attached to the run as a downloadable **artifact** (kept 90 days) and the crawl state is kept in the Actions cache.
+
+### What each run does
+
+```text
+restore state.sqlite3 (Hugging Face or Actions cache)
+  -> discover a few more search pages per query (progress is saved)
+  -> sample unseen repositories -> download zipballs -> clean / filter / dedup
+  -> stop cleanly when the time budget is reached
+  -> upload new shards + updated state in one commit (also runs if the crawl failed)
+```
+
+Hugging Face repo layout:
+
+```text
+data/train/train-<run>.jsonl.gz        {"text": "..."} per file
+data/validation/validation-<run>.jsonl.gz
+manifest/manifest-<run>.jsonl.gz       provenance: repo, path, commit, license, URL, hashes
+state/state.sqlite3                    crawl state (dedup hashes, crawled repos, search progress)
+stats/stats-<run>.json                 per-run statistics
+README.md                              dataset card (only created if missing)
+```
+
+Each run's page in the *Actions* tab shows a summary table (files accepted, total unique files so far, etc.).
+
+### Use the dataset
+
+```python
+from datasets import load_dataset
+
+ds = load_dataset("your-hf-username/python-code-dataset")  # add token=... if private
+print(ds["train"][0]["text"])
+```
+
+Or export everything to one plain-text file (each file followed by `<|file_end|>`):
+
+```powershell
+python -m github_code_crawler.json_to_txt "shards/*.jsonl.gz" data/code.txt
+```
+
+### Tuning
+
+- Time budget per run: the `max_runtime_minutes` input when running manually (default 300). Keep it ≤ 320 because GitHub stops jobs at 6 hours.
+- Schedule: edit the `cron` line in the workflow.
+- What gets crawled: `config.yaml` (queries, licenses, quality filters).
+- GitHub disables scheduled workflows in repositories with no activity for 60 days; any commit re-enables them.
+
+## LLM-training-oriented processing
+
+On top of syntax checking, secret scanning and deduplication, each file goes through:
+
+- **The Stack-style filters** (`quality`): rejects files with a line over 1,000 characters, average line length over 100, or less than 25% alphanumeric characters (minified code, embedded data, base64 blobs).
+- **E-mail redaction** (`privacy.redact_emails`): author/contact addresses are replaced with `<EMAIL>` before hashing (`example.com`-style placeholders are kept).
+- **Repository-level train/validation split** so code from one repo never leaks across splits.
+- **Cross-run deduplication**: exact + structural hashes are kept in the state DB, so shards from different runs never contain the same file.
+- **Per-run shards** (`--output-dir`), so new data is appended without re-uploading old data.
+- **Time budget** (`--max-runtime-minutes` / `runtime.max_runtime_minutes`): stops between files and keeps everything collected so far.
 
 ## Design goal
 
@@ -75,7 +144,13 @@ github-code-crawler/
 │   ├── state.py
 │   ├── dataset.py
 │   ├── pipeline.py
+│   ├── hub.py            # Hugging Face sync used by GitHub Actions
+│   ├── json_to_txt.py    # JSONL(.gz) -> plain-text corpus export
 │   └── logging_utils.py
+│
+├── .github/workflows/
+│   ├── ci.yml            # tests on every push
+│   └── build-dataset.yml # scheduled dataset builder
 │
 └── tests/
 ```

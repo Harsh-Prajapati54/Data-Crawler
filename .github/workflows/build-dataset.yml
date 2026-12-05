@@ -1,0 +1,163 @@
+name: Build dataset
+
+# Crawls GitHub on a schedule and grows the Python code dataset while you are offline.
+#
+# Storage (chosen automatically):
+#   * Hugging Face (recommended): set the HF_TOKEN secret and the HF_DATASET_REPO
+#     variable. Every run restores the crawl state from the dataset repo, crawls,
+#     and uploads new shards + the updated state in one commit.
+#   * Fallback: without those, each run's dataset is uploaded as a workflow
+#     artifact (kept 90 days) and the crawl state is kept in the Actions cache.
+#
+# Optional: a CRAWLER_GITHUB_TOKEN secret (personal access token) raises the
+# GitHub API limit from 1,000 to 5,000 requests/hour, so each run covers more repos.
+
+on:
+  schedule:
+    - cron: "17 */6 * * *" # every 6 hours (UTC)
+  workflow_dispatch:
+    inputs:
+      max_runtime_minutes:
+        description: "Crawl time budget in minutes (keep <= 320; jobs are capped at 6h)"
+        default: "300"
+      config:
+        description: "Config file"
+        default: "config.yaml"
+
+permissions:
+  contents: read
+
+# Never run two crawls at once: they would race on the shared state.
+concurrency:
+  group: dataset-crawler
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GITHUB_TOKEN: ${{ secrets.CRAWLER_GITHUB_TOKEN || github.token }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+      HF_PUBLIC: ${{ vars.HF_DATASET_PUBLIC }}
+      MAX_RUNTIME_MINUTES: ${{ inputs.max_runtime_minutes || '300' }}
+      CRAWLER_CONFIG: ${{ inputs.config || 'config.yaml' }}
+      RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: pip install -e ".[hub]"
+
+      - name: Choose storage backend
+        id: storage
+        run: |
+          if [ -n "$HF_TOKEN" ] && [ -n "$HF_DATASET_REPO" ]; then
+            echo "backend=hub" >> "$GITHUB_OUTPUT"
+            echo "Dataset and state are stored on Hugging Face: $HF_DATASET_REPO"
+          else
+            echo "backend=actions" >> "$GITHUB_OUTPUT"
+            echo "::notice::HF_TOKEN / HF_DATASET_REPO not configured: dataset is saved as a workflow artifact, state in the Actions cache."
+          fi
+
+      - name: Restore state (Hugging Face)
+        id: restore_hub
+        if: steps.storage.outputs.backend == 'hub'
+        run: python -m github_code_crawler.hub pull --repo "$HF_DATASET_REPO" --state run/state.sqlite3
+
+      - name: Restore state (Actions cache)
+        id: restore_cache
+        if: steps.storage.outputs.backend == 'actions'
+        uses: actions/cache/restore@v4
+        with:
+          path: run/state.sqlite3*
+          key: crawler-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: crawler-state-
+
+      - name: Crawl
+        timeout-minutes: 330
+        run: >-
+          python -m github_code_crawler
+          -c "$CRAWLER_CONFIG"
+          --output-dir out
+          --max-runtime-minutes "$MAX_RUNTIME_MINUTES"
+
+      # The steps below run even if the crawl failed or timed out, so the
+      # progress made so far (state + shards written per repository) is kept.
+      # They only run if state was restored successfully, so a failed restore
+      # can never overwrite the saved state with an empty one.
+
+      - name: Upload to Hugging Face
+        if: always() && steps.restore_hub.outcome == 'success'
+        run: |
+          extra=""
+          if [ "$HF_PUBLIC" = "true" ]; then extra="--public"; fi
+          python -m github_code_crawler.hub push \
+            --repo "$HF_DATASET_REPO" \
+            --data-dir out \
+            --state run/state.sqlite3 \
+            --stats run/stats.json \
+            --run-id "$RUN_ID" $extra
+
+      - name: Save state (Actions cache)
+        if: always() && steps.restore_cache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: run/state.sqlite3*
+          key: crawler-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload dataset artifact
+        if: always() && steps.restore_cache.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-code-dataset-${{ env.RUN_ID }}
+          path: out/
+          retention-days: 90
+          compression-level: 9
+          if-no-files-found: ignore
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crawler-logs-${{ env.RUN_ID }}
+          path: |
+            run/crawler.log
+            run/stats.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Run summary
+        if: always()
+        run: |
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          p = pathlib.Path("run/stats.json")
+          if not p.exists():
+              print("No stats.json was written (the crawl ended before finishing).")
+              raise SystemExit
+          s = json.loads(p.read_text())
+          rows = [
+              ("Files accepted", s.get("files_accepted")),
+              ("Dataset bytes (this run)", f"{s.get('dataset_size_bytes', 0):,}"),
+              ("Repositories crawled", s.get("repositories_crawled")),
+              ("Repositories failed", s.get("repositories_failed")),
+              ("Candidates in pool", s.get("unique_candidates")),
+              ("Exact duplicates skipped", s.get("rejected_exact_duplicate")),
+              ("Quality rejects", s.get("rejected_quality")),
+              ("Secret-scan rejects", s.get("rejected_security")),
+              ("Time budget reached", s.get("time_budget_reached")),
+              ("Total crawled repos (all runs)", s.get("state", {}).get("crawled")),
+              ("Total unique files (all runs)", s.get("state", {}).get("exact_hashes")),
+          ]
+          print("## Crawl summary\n\n| Metric | Value |\n|---|---|")
+          for k, v in rows:
+              print(f"| {k} | {v} |")
+          EOF
